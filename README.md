@@ -18,6 +18,12 @@ The popup also has a fuzzy filter and per-type filter chips; each entry carries
 a colored stripe for its environment type, and outline sections stick to the top
 of the list as you scroll.
 
+The list opens scrolled to where you are reading, with that entry already
+selected, so ↑/↓ start from there. That entry is the last one at or above
+roughly the top third of the page view, and a thin rule on its right edge marks
+it. While the panel is open, the marker follows the PDF as you scroll, and the list
+moves just enough to keep it in view. This is most useful with the panel pinned.
+
 ## Install (dev)
 
 ```sh

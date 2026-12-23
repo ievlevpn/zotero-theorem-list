@@ -109,11 +109,17 @@
 	};
 
 	// The markup is appended right after this script runs, but don't rely on the
-	// exact timing — watch for it, and disconnect as soon as it lands.
+	// exact timing — watch for it, and disconnect as soon as it lands or when
+	// the window closes.
 	if (!start()) {
+		const stop = () => {
+			obs.disconnect();
+			window.removeEventListener("unload", stop);
+		};
 		const obs = new MutationObserver(() => {
-			if (start()) obs.disconnect();
+			if (start()) stop();
 		});
 		obs.observe(document, { childList: true, subtree: true });
+		window.addEventListener("unload", stop, { once: true });
 	}
 }

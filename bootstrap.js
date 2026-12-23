@@ -161,6 +161,19 @@ let openPanel; // { el, btn, cleanup } of the single open popup, or null
 // reader itself so closing and reopening a tab doesn't re-scan.
 const scanCache = new Map();
 const CACHE_MAX = 20; // ~20 MB worst case
+// Active scans keyed by `${itemID}\0${kwKey}` so concurrent callers for the
+// same document and keyword set share one worker pool instead of spawning
+// duplicate pdf.getPageData() storms.
+const inFlight = new Map();
+
+const ROW_CAP = 400;                  // rows rendered per chunk on huge books
+const SEARCH_DEBOUNCE_THRESHOLD = 150; // debounce search only on larger lists
+const SEARCH_DEBOUNCE_MS = 80;
+
+function cancelAllScans() {
+	for (const entry of inFlight.values()) entry.signal.cancelled = true;
+	inFlight.clear();
+}
 
 // UI state persisted across popup opens (and across documents).
 let pinned = false;         // when on, panel survives jumps and outside clicks
@@ -189,12 +202,14 @@ function startup({ id, rootURI }) {
 // so drop them all and close any panel still showing the old list.
 function onTypesChanged() {
 	loadTypes();
+	cancelAllScans();
 	scanCache.clear();
 	closePanel();
 }
 
 function shutdown() {
 	closePanel();
+	cancelAllScans();
 	scanCache.clear();
 	if (prefObserver) Zotero.Prefs.unregisterObserver(prefObserver);
 	prefObserver = null;
@@ -253,6 +268,9 @@ const CSS = `
 .tl-section[data-level="1"] .tl-label{font-weight:700;font-size:13px}
 .tl-section:hover{background:color-mix(in srgb,CanvasText 18%,Canvas)}
 .tl-sel{outline:2px solid Highlight;outline-offset:-2px}
+/* "You are here": the last entry at or above the reading position. A thin rule
+   on the right edge, quiet enough not to compete with the selection outline. */
+.tl-here{box-shadow:inset -3px 0 0 color-mix(in srgb,CanvasText 40%,Canvas)}
 .tl-editor{display:flex;flex-direction:column;gap:4px;padding:6px 0 2px;
  border-top:1px solid color-mix(in srgb,CanvasText 15%,Canvas)}
 /* Author display rules outrank the UA [hidden] rule; without this the
@@ -266,6 +284,10 @@ const CSS = `
 .tl-edel{padding:2px 6px;line-height:1.2}
 .tl-edel:disabled{cursor:default;opacity:.45}
 .tl-eactions{display:flex;gap:4px}
+.tl-more{display:block;margin:8px auto;font:11px system-ui,sans-serif;padding:3px 12px;
+ border-radius:10px;cursor:pointer;border:1px solid color-mix(in srgb,CanvasText 25%,Canvas);
+ background:transparent;color:CanvasText}
+.tl-more:hover{background:color-mix(in srgb,CanvasText 10%,Canvas)}
 @media (prefers-reduced-motion:reduce){.tl-row,.tl-section,.tl-chip,.tl-btn{transition:none}}
 `;
 
@@ -323,7 +345,10 @@ function loadPanel(reader, doc, panel) {
 	};
 	msg("Scanning…");
 
-	extractTheorems(reader).then((items) => {
+	const scan = acquireScan(reader);
+	if (openPanel && openPanel.el === panel) openPanel.disposers.push(scan.cancel);
+
+	scan.promise.then((items) => {
 		if (!openPanel || openPanel.el !== panel) return; // closed meanwhile
 		if (items === null) return msg("No PDF (or not loaded yet).");
 		// Zero hits still builds the UI: the editor is the only way to undo a
@@ -440,16 +465,34 @@ function buildUI(doc, panel, reader, items) {
 	const controls = doc.createElement("div");
 	controls.className = "tl-controls";
 
+	const win = doc.defaultView;
+	let searchTimer = null;
+	const cancelSearchTimer = () => {
+		if (searchTimer !== null) { win.clearTimeout(searchTimer); searchTimer = null; }
+	};
+	openPanel.disposers.push(cancelSearchTimer);
+
 	const search = doc.createElement("input");
 	search.type = "search";
 	search.className = "tl-search";
 	search.placeholder = "Fuzzy filter…";
 	search.value = savedQuery;
-	search.addEventListener("input", () => { savedQuery = search.value; render(); });
+	search.addEventListener("input", () => {
+		savedQuery = search.value;
+		cancelSearchTimer();
+		if (items.length > SEARCH_DEBOUNCE_THRESHOLD) {
+			searchTimer = win.setTimeout(() => { searchTimer = null; render(); }, SEARCH_DEBOUNCE_MS);
+		} else {
+			render();
+		}
+	});
 	// Don't let typed keys trigger reader shortcuts; keep Escape working.
 	search.addEventListener("keydown", (e) => {
 		if (e.key === "Escape") return; // let it bubble so the panel closes
 		e.stopPropagation(); // typed keys must not trigger reader shortcuts
+		if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter") {
+			if (searchTimer !== null) { cancelSearchTimer(); render(); }
+		}
 		if (e.key === "ArrowDown") { e.preventDefault(); applySel(sel + 1); }
 		else if (e.key === "ArrowUp") { e.preventDefault(); applySel(sel - 1); }
 		else if (e.key === "Enter") { e.preventDefault(); if (shown[sel]) jumpTo(reader, shown[sel]); }
@@ -470,6 +513,7 @@ function buildUI(doc, panel, reader, items) {
 			chip.addEventListener("click", () => {
 				hidden.has(t) ? hidden.delete(t) : hidden.add(t);
 				chip.setAttribute("aria-pressed", String(!hidden.has(t)));
+				cancelSearchTimer();
 				render();
 			});
 			chipBar.append(chip);
@@ -542,12 +586,76 @@ function buildUI(doc, panel, reader, items) {
 	panel.append(list);
 
 	let shown = [];   // currently visible items
-	let rowEls = [];  // their row elements, parallel to shown
+	let rowEls = [];  // rendered row elements, prefix of shown
+	let moreBtn = null;
 	let sel = -1;     // index of the keyboard-selected row
+	let here = -1;    // index of the row marking the reading position
+
+	const makeMoreBtn = () => {
+		const rem = shown.length - rowEls.length;
+		if (rem <= 0) { moreBtn = null; return null; }
+		const step = Math.min(ROW_CAP, rem);
+		const btn = doc.createElement("button");
+		btn.className = "tl-more";
+		btn.textContent = rem <= ROW_CAP
+			? `Show remaining ${rem} (all ${shown.length})`
+			: `Show more (+${step}, ${rem} remaining)`;
+		btn.addEventListener("click", () => appendRowsTo(rowEls.length + ROW_CAP));
+		moreBtn = btn;
+		return btn;
+	};
+
+	const appendRowsTo = (target) => {
+		const end = Math.min(shown.length, target);
+		if (end <= rowEls.length) return;
+		if (moreBtn) { moreBtn.remove(); moreBtn = null; }
+		const frag = doc.createDocumentFragment();
+		for (let i = rowEls.length; i < end; i++) {
+			const r = makeRow(doc, reader, shown[i], colorOf);
+			rowEls.push(r);
+			frag.append(r);
+		}
+		const btn = makeMoreBtn();
+		if (btn) frag.append(btn);
+		list.append(frag);
+	};
+
+	// Move the marker to the current reading position. `follow` scrolls the list
+	// just enough to keep it visible — only when the marker actually moved, so
+	// browsing the list by hand while the PDF sits still is never fought.
+	const markHere = (follow, precomputedLoc) => {
+		const loc = precomputedLoc !== undefined ? precomputedLoc : readLocation(reader);
+		const i = loc ? hereIndex(shown, loc) : -1;
+		if (i === here) return;
+		if (rowEls[here]) rowEls[here].classList.remove("tl-here");
+		here = i;
+		if (here >= rowEls.length) appendRowsTo(Math.min(shown.length, here + 25));
+		const r = rowEls[here];
+		if (!r) return;
+		r.classList.add("tl-here");
+		if (follow) r.scrollIntoView({ block: "nearest" });
+	};
+	// Track the PDF while the panel is open (it matters most when pinned).
+	// Debounced: pdf.js updates its location after the scroll frame, not during.
+	const container = viewerOf(reader)?.container;
+	if (container) {
+		let t = null;
+		const onScroll = () => {
+			win.clearTimeout(t);
+			t = win.setTimeout(() => markHere(true), 120);
+		};
+		container.addEventListener("scroll", onScroll, { passive: true });
+		openPanel.disposers.push(() => {
+			win.clearTimeout(t);
+			container.removeEventListener("scroll", onScroll);
+		});
+	}
 
 	const applySel = (i) => {
 		if (rowEls[sel]) rowEls[sel].classList.remove("tl-sel");
-		sel = Math.max(0, Math.min(i, rowEls.length - 1));
+		const clamped = Math.max(0, Math.min(i, shown.length - 1));
+		if (clamped >= rowEls.length) appendRowsTo(Math.min(shown.length, clamped + ROW_CAP));
+		sel = Math.max(0, Math.min(clamped, rowEls.length - 1));
 		const r = rowEls[sel];
 		if (!r) return;
 		r.classList.add("tl-sel");
@@ -555,48 +663,77 @@ function buildUI(doc, panel, reader, items) {
 	};
 
 	const render = () => {
-		list.replaceChildren();
 		const q = savedQuery.trim().toLowerCase();
 		shown = items.filter((it) =>
 			!hidden.has(it.type) && fuzzy(q, (it.head + " " + it.rest).toLowerCase()));
 		count.textContent = `${shown.length} / ${items.length}`;
 		rowEls = [];
+		moreBtn = null;
 		sel = -1;
+		here = -1;
 		if (!shown.length) {
 			const none = doc.createElement("div");
 			none.className = "tl-msg";
 			none.textContent = items.length ? "No matches." : "No theorems found.";
-			list.append(none);
+			list.replaceChildren(none);
 			return;
 		}
-		for (const it of shown) {
-			const r = makeRow(doc, reader, it, colorOf);
+		const loc = readLocation(reader);
+		const initialHere = loc ? hereIndex(shown, loc) : -1;
+		// Auto-expand past ROW_CAP if the reading position sits further down so
+		// opening a massive textbook still lands directly on where you are.
+		const initialEnd = Math.min(shown.length,
+			initialHere >= ROW_CAP ? initialHere + 25 : ROW_CAP);
+		const frag = doc.createDocumentFragment();
+		for (let i = 0; i < initialEnd; i++) {
+			const r = makeRow(doc, reader, shown[i], colorOf);
 			rowEls.push(r);
-			list.append(r);
+			frag.append(r);
 		}
-		applySel(0);
+		const btn = makeMoreBtn();
+		if (btn) frag.append(btn);
+		list.replaceChildren(frag);
+		markHere(false, loc);
+		// Unfiltered → start at where you're reading, so ↑/↓ move from there.
+		// Filtered → the top match, so typing then Enter picks the best hit.
+		if (!q && here >= 0) {
+			applySel(here);
+			rowEls[here].scrollIntoView({ block: "center" });
+		} else applySel(0);
 	};
 
 	// Colors changed only: repaint stripes and chips, keep the scan and focus.
 	const recolor = () => {
+		cancelSearchTimer();
 		eff = typesFor(reader);
 		paintTypes();
 		rebuildChips();
 		render();
 	};
 
+	let activeScan = null;
+	let scanGen = 0;
+	const cancelActiveScan = () => { if (activeScan) { activeScan.cancel(); activeScan = null; } };
+	openPanel.disposers.push(cancelActiveScan);
+
 	// Keywords changed: the cached scan no longer reflects them. Re-scan and swap
 	// the items in, leaving the controls and the editor (and focus) untouched.
 	const rescan = () => {
+		cancelActiveScan();
+		const gen = ++scanGen;
 		scanCache.delete(reader.itemID);
 		count.textContent = "scanning…";
-		extractTheorems(reader).then((fresh) => {
-			if (!openPanel || openPanel.el !== panel) return; // closed meanwhile
+		const scan = acquireScan(reader);
+		activeScan = scan;
+		scan.promise.then((fresh) => {
+			if (activeScan === scan) activeScan = null;
+			if (gen !== scanGen || !openPanel || openPanel.el !== panel) return; // superseded or closed
 			items = fresh || [];
 			recolor();
 		}).catch((e) => {
+			if (activeScan === scan) activeScan = null;
 			Zotero.debug("Theorem List: re-scan failed - " + ((e && e.stack) || e));
-			if (openPanel && openPanel.el === panel) count.textContent = "scan failed";
+			if (gen === scanGen && openPanel && openPanel.el === panel) count.textContent = "scan failed";
 		});
 	};
 
@@ -697,14 +834,17 @@ function makePanel(reader, doc, btn) {
 		d.addEventListener("keydown", onKey, true);
 	}
 
+	const disposers = []; // teardown registered later by buildUI
 	openPanel = {
 		el: panel,
 		btn,
+		disposers,
 		cleanup: () => {
 			for (const d of docs) {
 				d.removeEventListener("pointerdown", onDown, true);
 				d.removeEventListener("keydown", onKey, true);
 			}
+			for (const f of disposers) f();
 		},
 	};
 	return panel;
@@ -733,9 +873,88 @@ function jumpTo(reader, it) {
 	if (!pinned) closePanel();
 }
 
+// --- reading position ------------------------------------------------------
+
+function viewerOf(reader) {
+	const win = reader?._internalReader?._primaryView?._iframeWindow;
+	const v = win?.PDFViewerApplication?.pdfViewer;
+	return v ? Components.utils.waiveXrays(v) : null;
+}
+
+// Where the reader is, as { pageIndex, y } in the same bottom-left PDF-point
+// space as item rects. pdf.js's _location gives the page at the top of the
+// viewport and the y of the viewport's top edge on it; we then drop a third of
+// the viewport, so a header you've scrolled to (but not past) already counts.
+// null when the viewer isn't reachable — the marker just doesn't show.
+function readLocation(reader) {
+	try {
+		const v = viewerOf(reader);
+		if (!v) return null;
+		const loc = v._location;
+		if (!loc || !Number.isFinite(loc.top))
+			return { pageIndex: v.currentPageNumber - 1, y: Infinity }; // page-level only
+		const ptToPx = v.currentScale * 96 / 72; // CSS px per PDF point
+		const drop = ptToPx > 0 ? v.container.clientHeight / 3 / ptToPx : 0;
+		return { pageIndex: loc.pageNumber - 1, y: loc.top - drop };
+	} catch (e) {
+		Zotero.debug("Theorem List: reading position unavailable - " + e);
+		return null;
+	}
+}
+
+// Index of the last item at or above `loc` in the (page, top-to-bottom) order
+// extractTheorems sorts by; -1 when the reader is above the first one. A
+// whole-page item (no rect) counts as the very top of its page.
+function hereIndex(items, loc) {
+	let at = -1;
+	for (let i = 0; i < items.length; i++) {
+		const it = items[i];
+		const top = (it.rects && it.rects.length) ? it.rects[0][3] : Infinity;
+		if (it.pageIndex < loc.pageIndex || (it.pageIndex === loc.pageIndex && top >= loc.y)) at = i;
+		else break;
+	}
+	return at;
+}
+
 // --- PDF scanning ----------------------------------------------------------
 
-async function extractTheorems(reader) {
+// Acquire a scan for `reader`, coalescing concurrent callers for the same
+// (itemID, kwKey) onto one in-flight worker pool and returning a per-caller
+// `cancel()` handle that aborts the underlying scan once no waiters remain.
+function acquireScan(reader) {
+	const cacheKey = reader.itemID;
+	if (cacheKey != null && scanCache.has(cacheKey)) {
+		return { promise: Promise.resolve(scanCache.get(cacheKey)), cancel: () => {} };
+	}
+	const key = cacheKey != null ? cacheKey + "\u0000" + kwKey(typesFor(reader).list) : null;
+	if (key != null) {
+		let entry = inFlight.get(key);
+		if (!entry || entry.signal.cancelled) {
+			const signal = { cancelled: false };
+			entry = { signal, waiters: 0, promise: null };
+			entry.promise = extractTheorems(reader, signal).finally(() => {
+				if (inFlight.get(key) === entry) inFlight.delete(key);
+			});
+			inFlight.set(key, entry);
+		}
+		entry.waiters++;
+		let released = false;
+		const cancel = () => {
+			if (released) return;
+			released = true;
+			if (--entry.waiters <= 0) {
+				entry.signal.cancelled = true;
+				if (inFlight.get(key) === entry) inFlight.delete(key);
+			}
+		};
+		return { promise: entry.promise, cancel };
+	}
+	const signal = { cancelled: false };
+	return { promise: extractTheorems(reader, signal), cancel: () => { signal.cancelled = true; } };
+}
+
+async function extractTheorems(reader, signal = { cancelled: false }) {
+	if (signal.cancelled) return null;
 	// No itemID (unexpected reader shape) → skip the cache rather than let every
 	// such reader collide on one undefined key and serve each other's results.
 	const cacheKey = reader.itemID;
@@ -745,7 +964,9 @@ async function extractTheorems(reader) {
 	if (!pdf) return null; // not a PDF, or reader not ready
 	const { keywords } = typesFor(reader); // per-book override, or the global list
 
-	const Cu = Components.utils;
+	const Cu = typeof Components !== "undefined"
+		? Components.utils
+		: { waiveXrays: (x) => x, cloneInto: (x) => x };
 	const N = pdf.numPages;
 
 	// Zotero's pdf.js fork: structured text per page, not getTextContent().
@@ -757,6 +978,7 @@ async function extractTheorems(reader) {
 		const items = [];
 		try {
 			const data = Cu.waiveXrays(await pdf.getPageData(Cu.cloneInto({ pageIndex: i }, win)));
+			if (signal.cancelled) return items;
 			const chars = data && data.chars;
 			if (chars && chars.length) {
 				for (const line of charsToLines(chars)) {
@@ -765,7 +987,7 @@ async function extractTheorems(reader) {
 				}
 			}
 		} catch (e) {
-			Zotero.debug(`Theorem List: page ${i + 1} unreadable, skipped - ` + e);
+			if (typeof Zotero !== "undefined") Zotero.debug(`Theorem List: page ${i + 1} unreadable, skipped - ` + e);
 		}
 		return items;
 	};
@@ -779,12 +1001,16 @@ async function extractTheorems(reader) {
 	const perPage = new Array(N);
 	let next = 0;
 	const worker = async () => {
-		while (next < N) {
+		while (!signal.cancelled && next < N) {
 			const i = next++;
-			perPage[i] = await scanPage(i);
+			if (signal.cancelled) return;
+			const pageItems = await scanPage(i);
+			if (signal.cancelled) return;
+			perPage[i] = pageItems;
 		}
 	};
 	await Promise.all(Array.from({ length: Math.min(CONCURRENCY, N) }, worker));
+	if (signal.cancelled) return null;
 
 	const out = [];
 	for (const items of perPage) if (items) out.push(...items);
@@ -792,7 +1018,8 @@ async function extractTheorems(reader) {
 	// Sections come from the PDF's own outline (bookmarks) — far more reliable
 	// than guessing headings from the page text. Interleave by page; show a
 	// section heading before the theorems sitting on the same page.
-	out.push(...await extractOutline(pdf, Cu));
+	out.push(...await extractOutline(pdf, Cu, signal));
+	if (signal.cancelled) return null;
 	// Within a page, order top-to-bottom so a theorem above a heading stays above
 	// it. Bottom-left origin → larger top-y is higher. Whole-page section dests
 	// have no rect (topY=∞) → sort to page top, falling back to section-first.
@@ -810,15 +1037,18 @@ async function extractTheorems(reader) {
 
 // Read the PDF outline and flatten it to section items. Returns [] if the PDF
 // has no outline or anything goes wrong (sections are a bonus, never fatal).
-async function extractOutline(pdf, Cu) {
+async function extractOutline(pdf, Cu, signal = { cancelled: false }) {
+	if (signal.cancelled) return [];
 	let outline;
 	try { outline = Cu.waiveXrays(await pdf.getOutline()); } catch (e) { return []; }
-	if (!outline || !outline.length) return [];
+	if (signal.cancelled || !outline || !outline.length) return [];
 
 	const out = [];
 	const walk = async (nodes, level) => {
 		for (const node of nodes) {
+			if (signal.cancelled) return;
 			const loc = await destToLocation(pdf, Cu, node.dest);
+			if (signal.cancelled) return;
 			if (loc) out.push({ type: "Section", isSection: true, level, head: (node.title || "").trim() || "(untitled)", rest: "", pageIndex: loc.pageIndex, rects: loc.rects });
 			if (node.items && node.items.length) await walk(node.items, level + 1);
 		}
@@ -891,4 +1121,4 @@ function charsToLines(chars) {
 }
 
 // node-only: lets test.js import the pure helpers; no-op inside Zotero.
-if (typeof module !== "undefined") module.exports = { charsToLines, classify, fuzzy, applyTypes, clickAction, CSS };
+if (typeof module !== "undefined") module.exports = { charsToLines, classify, fuzzy, applyTypes, clickAction, hereIndex, acquireScan, extractTheorems, cancelAllScans, scanCache, CSS };

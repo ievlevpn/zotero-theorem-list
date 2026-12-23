@@ -1,6 +1,6 @@
 // Self-check: node test.js  (exits non-zero on failure)
 const assert = require("assert");
-const { charsToLines, classify, fuzzy, applyTypes, clickAction, CSS } = require("./bootstrap.js");
+const { charsToLines, classify, fuzzy, applyTypes, clickAction, hereIndex, acquireScan, cancelAllScans, scanCache, CSS } = require("./bootstrap.js");
 
 // --- classify: bold regime (number optional, reject section-title shape) ---
 assert.deepStrictEqual(classify("Theorem.", true), { type: "Theorem", head: "Theorem", rest: "" });
@@ -108,4 +108,73 @@ assert.ok(fuzzy("thm", "theorem main"));
 assert.ok(fuzzy("morse", "smooth morse case"));
 assert.ok(!fuzzy("xyz", "theorem"));
 
-console.log("ok");
+// --- hereIndex: last item at or above the reading position ---
+{
+	const at = (p, y) => ({ pageIndex: p, rects: [[0, y - 10, 100, y]] });
+	const items = [{ pageIndex: 0 }, at(0, 500), at(0, 200), { pageIndex: 2 }, at(2, 300)];
+	assert.strictEqual(hereIndex(items, { pageIndex: 0, y: 600 }), 0);  // whole-page section = page top
+	assert.strictEqual(hereIndex(items, { pageIndex: 0, y: 300 }), 1);  // passed y=500, not y=200
+	assert.strictEqual(hereIndex(items, { pageIndex: 1, y: 700 }), 2);  // page with nothing → last before it
+	assert.strictEqual(hereIndex(items, { pageIndex: 2, y: Infinity }), 3); // page-level fallback
+	assert.strictEqual(hereIndex(items, { pageIndex: 9, y: 0 }), 4);
+	assert.strictEqual(hereIndex(items.slice(1), { pageIndex: 0, y: 900 }), -1); // above everything
+	assert.strictEqual(hereIndex([], { pageIndex: 3, y: 0 }), -1);
+}
+
+// --- acquireScan: cancellation and in-flight coalescing ---
+(async () => {
+	const makeReader = (itemID, numPages, onPage) => ({
+		itemID,
+		_internalReader: {
+			_primaryView: {
+				_iframeWindow: {
+					PDFViewerApplication: {
+						pdfDocument: {
+							numPages,
+							getPageData: ({ pageIndex }) => onPage(pageIndex),
+							getOutline: async () => [],
+						},
+					},
+				},
+			},
+		},
+	});
+
+	// 1. Concurrent scans for the same (itemID, kwKey) share a single worker pool.
+	let calls = 0;
+	const readerA = makeReader(101, 20, async (pageIndex) => {
+		calls++;
+		await new Promise((r) => setTimeout(r, 2));
+		return { chars: pageIndex === 0 ? [].concat(word("Theorem", { bold: true }), sp(), word("1.", { bold: true, brk: "line" })) : [] };
+	});
+	const s1 = acquireScan(readerA);
+	const s2 = acquireScan(readerA);
+	// Cancelling one waiter while another remains must NOT cancel the shared scan.
+	s1.cancel();
+	const res2 = await s2.promise;
+	assert.strictEqual(calls, 20, "coalesced scan should fetch each page once, got " + calls);
+	assert.strictEqual(res2.length, 1);
+	assert.ok(scanCache.has(101), "completed scan should populate scanCache");
+
+	// 2. Cancelling the only waiter aborts remaining pages and does not cache.
+	let callsB = 0;
+	const readerB = makeReader(202, 50, async () => {
+		callsB++;
+		await new Promise((r) => setTimeout(r, 5));
+		return { chars: [] };
+	});
+	const s3 = acquireScan(readerB);
+	await new Promise((r) => setTimeout(r, 2));
+	s3.cancel();
+	const res3 = await s3.promise;
+	assert.strictEqual(res3, null, "cancelled scan should resolve to null");
+	assert.ok(callsB < 50, "cancelled scan should stop early, fetched " + callsB);
+	assert.ok(!scanCache.has(202), "cancelled scan must not pollute scanCache");
+
+	cancelAllScans();
+	scanCache.clear();
+	console.log("ok");
+})().catch((e) => {
+	console.error(e);
+	process.exit(1);
+});
